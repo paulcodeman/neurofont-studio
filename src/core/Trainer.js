@@ -55,6 +55,7 @@ export class Trainer{
   loss(batch){
     const n=batch.ids.length,p=this.forward(tf.tensor1d(batch.ids,'int32'),tf.tensor2d(batch.xy,[n,2]),true);
     const [d,c]=tf.split(tf.tensor2d(batch.target,[n,2]),2,1), diff=p.sub(d).square();
+    if(this.config.geometry==='curve')return diff.mean();
     const near=d.abs().mul(-5).exp();
     const regression=diff.mul(near.mul(this.config.near??2).add(1));
     const sign=tf.softplus(p.mul(d.sign()).mul(-6)).mul(tf.scalar(1).sub(c));

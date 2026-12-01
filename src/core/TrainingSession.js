@@ -10,10 +10,10 @@ async function makeTrainer(backend,args){
   return Object.assign(Object.fromEntries(['train','validate','snapshot','memory','checkpoint','restore'].map(method=>[method,(...args)=>call(method,...args)])),{dispose:()=>worker.close()});
 }
 export class TrainingSession{
-  static async create({architecture,metadata,contours,config,weights,optimizer,step=0,seconds=0,history=[],best,stale=0}){
+  static async create({architecture,metadata,contours,outlines,config,weights,optimizer,step=0,seconds=0,history=[],best,stale=0}){
     const backend=await chooseBackend(config.backend), trainer=await makeTrainer(backend,[architecture,metadata,config,weights]);
     const worker=new WorkerClient(new Worker(new URL('../workers/dataset.worker.js',import.meta.url),{type:'module'}));
-    worker.worker.postMessage({init:[metadata,contours,config]});
+    worker.worker.postMessage({init:[metadata,config.geometry==='curve'?outlines:contours,config]});
     try{await trainer.restore(optimizer);}catch(e){trainer.dispose();worker.close();throw e;}
     return Object.assign(new TrainingSession(),{architecture,metadata,config,backend,trainer,worker,step,seconds,history,best:best??Infinity,stale,active:false});
   }
@@ -32,10 +32,10 @@ export class TrainingSession{
         const validationTick=this.step===1||this.step%this.config.every===0||this.step===limit;
         if(validationTick&&(this.step===1||this.step===limit||performance.now()-update>180)){
           const size=Math.min(8192,Math.max(256,this.metadata.glyphs.length*2));
-          const validation=await this.trainer.validate(await this.worker.send({step:0,size,validation:true}));
+          const validation=this.config.geometry==='curve'?null:await this.trainer.validate(await this.worker.send({step:0,size,validation:true}));
           const now=performance.now(), point={step:this.step,loss,validation,speed:(this.step-count)*1000/Math.max(1,now-update),lr};
           count=this.step;update=now;
-          if(validation<this.best-1e-6){this.best=validation;this.stale=0;}else this.stale++;
+          if(validation!==null){if(validation<this.best-1e-6){this.best=validation;this.stale=0;}else this.stale++;}
           this.history.push(point);await onUpdate?.(point,await this.trainer.snapshot(),await this.trainer.memory());
           if(this.config.patience&&this.stale>=this.config.patience)return 'Early stopping';
         }

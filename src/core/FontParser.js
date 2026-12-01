@@ -29,11 +29,11 @@ export function selectGlyphs(source,preset,text){
 }
 export function extractGlyphs(source, selection, truncation){
   const {units,family,style,ascender,descender}=source.info;
-  const contours=[];
+  const contours=[],outlines=[];
   const glyphs=selection.map(([id,codes])=>{
     const g=source.font.glyphs.get(id), p=g.getBoundingBox();
-    const flat=flatten(g.path.commands,units);contours.push(flat);
+    const flat=flatten(g.path.commands,units);contours.push(flat);outlines.push(flat.length?g.path.commands:[]);
     return {id,codes,advance:g.advanceWidth??0,bearing:g.leftSideBearing??p.x1,bbox:[p.x1,p.y1,p.x2,p.y2],empty:!flat.length};
   });
-  return {metadata:{units,family,style,ascender,descender,truncation,glyphs},contours};
+  return {metadata:{units,family,style,ascender,descender,truncation,glyphs},contours,outlines};
 }

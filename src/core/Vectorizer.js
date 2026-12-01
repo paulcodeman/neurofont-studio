@@ -30,5 +30,5 @@ export function vectorize(grid,{tolerance=.001,minArea=.000002,curves=true}={}){
   }
   return commands;
 }
-export function svgPath(commands){const f=x=>+x.toFixed(6);return commands.map(c=>c.type==='Z'?'Z':c.type==='Q'?`Q${f(c.x1)} ${f(-c.y1)} ${f(c.x)} ${f(-c.y)}`:`${c.type}${f(c.x)} ${f(-c.y)}`).join('');}
+export function svgPath(commands){const f=x=>+x.toFixed(8);return commands.map(c=>c.type==='Z'?'Z':c.type==='Q'?`Q${f(c.x1)} ${f(-c.y1)} ${f(c.x)} ${f(-c.y)}`:c.type==='C'?`C${f(c.x1)} ${f(-c.y1)} ${f(c.x2)} ${f(-c.y2)} ${f(c.x)} ${f(-c.y)}`:`${c.type}${f(c.x)} ${f(-c.y)}`).join('');}
 export function svgDocument(commands,{x,y,size}){return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${x} ${-y-size} ${size} ${size}"><path fill-rule="nonzero" d="${svgPath(commands)}"/></svg>`;}

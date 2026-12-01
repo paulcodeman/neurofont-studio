@@ -57,3 +57,29 @@ test('OTF input, Auto Compress, actual INT4 file and portable checkpoint',async 
   await field('steps').fill('20');await field('start').click();await expect(field('state-badge')).toHaveText('Цель по шагам достигнута');
   await expect(field('step-label')).toContainText('20 / 20');
 });
+
+test('Bezier modes: compare DELTA and trained INT8, then reopen both without the source',async ({page})=>{
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));
+  const field=id=>page.locator(`#${id}`);await page.goto('./');
+  const set=async (id,name,buffer)=>field(id).setInputFiles({name,mimeType:'application/octet-stream',buffer});
+  const get=async id=>{const promised=page.waitForEvent('download');await field(id).click();return readFile(await (await promised).path());};
+  await set('font-file','synthetic.ttf',Buffer.from(syntheticFont()));
+  await field('geometry').selectOption('direct');
+  await expect(field('start')).toBeDisabled();await expect(field('iou')).toHaveText('100%');
+  await field('benchmark').click();await expect(field('mode-comparison')).toContainText('DELTA');
+  const direct=await get('export-nfont'), directSVG=await get('export-svg');
+  expect(decodeNeuralFont(Uint8Array.from(direct).buffer).geometry).toBe('direct');
+  await field('geometry').selectOption('curve');
+  await field('backend').selectOption('cpu');await field('width').fill('24');await field('layers').fill('2');await field('embedding').fill('4');
+  await field('batch').fill('128');await field('steps').fill('360');await field('lr').fill('.003');await field('decay').fill('1');
+  await field('start').click();await expect(field('state-badge')).toHaveText('Цель по шагам достигнута',{timeout:45000});
+  await expect(field('val')).toHaveText('—');await field('quantize').click();await expect(field('state-badge')).toHaveText('Проверено · INT8');
+  await expect(field('mode-comparison')).toContainText('DELTA');await expect(field('mode-comparison')).toContainText('Безье · нейросеть · INT8');
+  const curved=await get('export-nfont'), report=JSON.parse((await get('export-report')).toString());
+  expect(report.quantized[0].mean.iou).toBeGreaterThan(.75);expect(report.comparison.find(c=>c.type==='DELTA').iou).toBe(1);
+  for(const [mode,file] of [['direct',direct],['curve',curved]]){
+    await page.reload();await set('nfont-file',`${mode}.nfont`,file);await expect(field('geometry')).toHaveValue(mode);
+    await expect(field('original')).toBeHidden();await expect(field('prediction')).toBeVisible();
+    const svg=await get('export-svg');expect(svg.toString()).toMatch(/<path.*d="M/);if(mode==='direct')expect(svg).toEqual(directSVG);
+  }expect(errors).toEqual([]);
+});

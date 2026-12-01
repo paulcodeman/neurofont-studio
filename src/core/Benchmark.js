@@ -44,10 +44,11 @@ export async function benchmark(engine,fields,resolutions,onProgress=()=>{},canc
     for(let i=0;i<fields.length;i++){
       if(cancelled())return result;
       const g=metadata.glyphs[i],a=sampleGrid(fields[i].at,glyphDomain(g,metadata),width),start=performance.now(), b=engine.renderGlyph(i,{width,fresh:true}),ms=performance.now()-start;
-      items.push({char:String.fromCodePoint(g.codes[0]),id:i,ms,...compare(a,b,metadata.truncation)});onProgress(width,i+1,fields.length);await yieldUI();
+      const svgStart=performance.now();engine.renderSVG(i,{resolution:width,fresh:true});const svgMs=performance.now()-svgStart;
+      items.push({char:String.fromCodePoint(g.codes[0]),id:i,ms,svgMs,...compare(a,b,metadata.truncation)});onProgress(width,i+1,fields.length);await yieldUI();
     }
     items.sort((a,b)=>a.iou-b.iou);
-    const mean=Object.fromEntries(['iou','dice','mismatch','mae','rmse','boundary','ms'].map(k=>[k,items.reduce((s,it)=>s+it[k],0)/items.length]));
+    const mean=Object.fromEntries(['iou','dice','mismatch','mae','rmse','boundary','ms','svgMs'].map(k=>[k,items.reduce((s,it)=>s+it[k],0)/items.length]));
     result.push({width,mean,worst:items[0],items});
   }return result;
 }

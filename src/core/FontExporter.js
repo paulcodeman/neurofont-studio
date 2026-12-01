@@ -1,5 +1,4 @@
 import opentype from 'opentype.js';
-import {vectorize} from './Vectorizer.js';
 import {yieldUI} from './Benchmark.js';
 
 async function fontEditor(){return import('fonteditor-core');}
@@ -7,11 +6,12 @@ let woffReady;
 export async function exportOutlineFont(engine,type,width,options,onProgress=()=>{}){
   const {metadata:m}=engine, glyphs=[new opentype.Glyph({name:'.notdef',advanceWidth:Math.round(m.units/2),path:new opentype.Path()})];
   for(const [i,g] of m.glyphs.entries()){
-    const path=new opentype.Path(), commands=vectorize(engine.renderGlyph(i,{width}),options), u=m.units;
+    const path=new opentype.Path(), commands=engine.outline(i,{resolution:width,...options}), u=m.units;
     for(const c of commands){
       const {x,y,x1,y1}=c;
       if(c.type==='M')path.moveTo(x*u,y*u);else if(c.type==='L')path.lineTo(x*u,y*u);
-      else if(c.type==='Q')path.quadraticCurveTo(x1*u,y1*u,x*u,y*u);else path.close();
+      else if(c.type==='Q')path.quadraticCurveTo(x1*u,y1*u,x*u,y*u);
+      else if(c.type==='C')path.curveTo(x1*u,y1*u,c.x2*u,c.y2*u,x*u,y*u);else path.close();
     }
     // opentype.js 1.x does not copy options.unicodes; cmap 12 is inferred from glyph.unicode.
     const glyph=new opentype.Glyph({name:`uni${g.codes[0].toString(16).toUpperCase()}`,unicode:g.codes.find(cp=>cp>0xffff)??g.codes[0],advanceWidth:Math.round(g.advance),path});

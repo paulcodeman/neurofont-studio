@@ -8,12 +8,14 @@ import {NeuralFont} from '../core/InferenceEngine.js';
 import {encodeNeuralFont,decodeNeuralFont,estimateBytes} from '../core/Codec.js';
 import {TrainingSession} from '../core/TrainingSession.js';
 import {baselines,exportOutlineFont} from '../core/FontExporter.js';
+import {curveModes,curveTopology} from '../core/CurveData.js';
 import {saveProject,loadProject,listProjects,deleteProject} from '../storage/ProjectStorage.js';
 
-const setup=['preset','custom','embedding','width','layers','fourier','activation','truncation','backend','batch','seed','every','decay','nearMix','uniformMix','lineMix','cornerMix','near','sign','contour','clip','patience','qat'];
+const sdfFields=['nearMix','uniformMix','lineMix','cornerMix','near','sign','contour','patience'];
+const setup=['geometry','preset','custom','embedding','width','layers','fourier','activation','truncation','backend','batch','seed','every','decay','clip','qat',...sdfFields];
 const textFields=['preview-text','text-size','tracking','leading','text-zoom','ink','paper'];
 const previewFields=['resolution','view','aa','guides','zoom','tolerance','min-area','curves'];
-const savedFields=[...setup,...previewFields,...textFields,'steps','lr','quant','chart-mode','logscale','benchmark-res','glyph','auto-iou','auto-worst','auto-boundary','auto-time','auto-size','auto-steps'];
+const savedFields=[...setup,...previewFields,...textFields,'steps','lr','quant','chart-mode','logscale','benchmark-res','glyph','gallery-scale','gallery-count','auto-iou','auto-worst','auto-boundary','auto-time','auto-size','auto-steps'];
 const runtimeURL=`${import.meta.env.BASE_URL}runtime/neurofont.js`;
 const wait=()=>new Promise(r=>setTimeout(r,0));
 function download(content,name,type='application/octet-stream'){
@@ -24,7 +26,7 @@ function base64(buffer){const bytes=new Uint8Array(buffer);let s='';for(let i=0;
 
 export class App{
   constructor(root){
-    this.baseToken=0;root.innerHTML=markup;this.views=new Views(this);this.chart=new LossChart($('chart'));this.log('Готово. Загрузите TTF, OTF или нейрошрифт NFNT.');
+    this.baseToken=0;this.comparison=new Map();root.innerHTML=markup;this.views=new Views(this);this.chart=new LossChart($('chart'));this.log('Готово. Загрузите TTF, OTF или нейрошрифт NFNT.');
     this.bind();this.views.glyphs();this.views.sizes();this.views.metrics();this.buttons();
     this.runtime().then(blob=>{this.runtimeBytes=blob.size;this.views.sizes();}).catch(()=>{});
   }
@@ -40,11 +42,14 @@ export class App{
     const drop=$('drop');drop.ondragover=e=>{e.preventDefault();if(!this.busy)drop.classList.add('over');};drop.ondragleave=()=>drop.classList.remove('over');
     drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');const file=e.dataTransfer.files[0];if(file&&!this.busy)this.safe(()=>/\.nfont$/i.test(file.name)?this.loadNeural(file):this.loadOriginal(file));};
     for(const id of ['preset','custom','truncation'])$(id).addEventListener('change',()=>this.safe(()=>this.prepare()));
+    $('geometry').onchange=()=>this.safe(()=>{this.clearModel();this.projectId=null;this.prepareMode();this.refresh();});
     for(const id of ['embedding','width','layers','activation','fourier','quant'])$(id).onchange=()=>{if(id==='quant'){this.quantEngine=null;this.quantBench=null;if(this.bench)this.views.benchmarks(this.bench);this.views.preview();this.views.queueText();}this.views.sizes();};
     for(const id of previewFields)$(id).oninput=()=>this.safe(()=>this.views.preview());
     for(const id of textFields)$(id).oninput=()=>this.views.queueText();
     for(const id of ['chart-mode','logscale'])$(id).onchange=()=>this.views.chart();
-    $('glyph').onchange=()=>{this.views.page=Math.floor(num('glyph')/24);this.views.gallery();this.views.preview();};
+    $('glyph').onchange=()=>{this.views.showSelectedPage();this.views.preview();};
+    $('gallery-scale').onchange=()=>this.views.gallery();
+    $('gallery-count').onchange=()=>this.views.showSelectedPage();
     for(const stage of document.querySelectorAll('.stage')){
       let pos;stage.onpointerdown=e=>{stage.setPointerCapture(e.pointerId);pos=[e.clientX,e.clientY];};
       stage.onpointerup=stage.onpointercancel=()=>{pos=null;};
@@ -56,27 +61,34 @@ export class App{
   status(text){$('state-badge').textContent=text;}
   buttons(){
     const ready=!!this.metadata?.glyphs.length,source=!!this.source,engine=!!this.engine,busy=!!this.busy,running=this.busy==='train'||this.busy==='auto';
+    const mode=$('geometry').value,direct=mode==='direct';
     for(const id of ['load-font','drop','load-nfont','projects','import-checkpoint'])$(id).disabled=busy;
-    for(const id of setup)$(id).disabled=busy||!source&&['preset','custom','truncation'].includes(id);
-    for(const id of ['start','auto'])$(id).disabled=busy||!ready||!source;
+    for(const id of setup)$(id).disabled=id==='geometry'?busy||engine&&!source:busy||!source&&['preset','custom','truncation'].includes(id)||direct&&!['preset','custom','truncation'].includes(id)||mode==='curve'&&sdfFields.includes(id);
+    for(const id of ['start','auto'])$(id).disabled=busy||!ready||!source||direct;
+    for(const id of ['steps','lr'])$(id).disabled=direct||busy&&this.busy!=='train';
+    for(const id of ['tolerance','min-area','curves'])$(id).disabled=mode!=='sdf';
     for(const id of ['pause','stop'])$(id).disabled=id==='pause'?this.busy!=='train':!running&&this.busy!=='benchmark';
-    for(const id of ['reset','save','export-checkpoint'])$(id).disabled=busy||(id==='export-checkpoint'?!this.session:!ready);
-    for(const id of ['export-nfont','export-svg','export-png','export-ttf','export-otf','export-report','quantize','benchmark'])$(id).disabled=busy||!engine||(['quantize','benchmark'].includes(id)&&!source);
-    $('quant').disabled=busy;
+    for(const id of ['reset','save','export-checkpoint'])$(id).disabled=busy||(id==='export-checkpoint'?!this.session:!ready)||id==='reset'&&!source;
+    for(const id of ['export-nfont','export-svg','export-png','export-ttf','export-otf','export-report','quantize','benchmark'])$(id).disabled=busy||!engine||(['quantize','benchmark'].includes(id)&&!source)||direct&&id==='quantize';
+    $('quant').disabled=busy||direct;
     $('start').textContent=this.session?'▶ Продолжить':'▶ Обучить';
+    $('prediction-label').textContent=direct?'Декодированные кривые':'Нейросеть';
+    $('prediction-empty').textContent=direct?'Загрузите шрифт':'Запустите обучение';
+    $('geometry-note').textContent={sdf:'Сеть предсказывает расстояние до границы. SVG строится по сетке.',direct:'Хранит команды и координаты Безье без обучения и без потерь геометрии.',curve:'Структура контура хранится, координаты предсказывает сеть. Сравнивайте качество по IoU и ошибке границы.'}[mode];
   }
   async job(name,fn){if(this.busy)return;this.busy=name;this.cancelled=false;this.stopRequested=false;this.buttons();try{return await fn();}finally{this.busy=null;this.activeSession=null;this.buttons();}}
   async runtime(){const r=await fetch(runtimeURL);if(!r.ok||!(r.headers.get('content-type')??'').includes('javascript'))throw Error('Соберите runtime: npm run runtime');return r.blob();}
   viewEngine(){return this.quantEngine??this.engine;}
+  geometryInfo(){return {geometry:$('geometry').value,topology:this.engine?.topology??this.topology,outlines:this.engine?.outlines??this.outlines};}
   readArchitecture(){const a={...Object.fromEntries(['embedding','width','layers','fourier'].map(id=>[id,num(id)])),activation:$('activation').value};checkArchitecture(a);return a;}
   readConfig(){
-    const fields=['batch','seed','every','decay','nearMix','uniformMix','lineMix','cornerMix','near','sign','contour','clip','patience'];this.validate([...fields,'lr','steps','truncation']);
-    const values=Object.fromEntries(fields.map(id=>[id,num(id)])), mix=['nearMix','uniformMix','lineMix','cornerMix'].map(id=>values[id]);if(!mix.some(n=>n>0))throw Error('Задайте ненулевое распределение выборки');
-    return {...values,lr:num('lr'),mix,backend:$('backend').value,qat:$('qat').value};
+    const geometry=$('geometry').value, fields=['batch','seed','every','decay','clip',...(geometry==='sdf'?sdfFields:[])];this.validate([...fields,'lr','steps','truncation']);
+    const values=Object.fromEntries(fields.map(id=>[id,num(id)])), mix=['nearMix','uniformMix','lineMix','cornerMix'].map(id=>values[id]);if(geometry==='sdf'&&!mix.some(n=>n>0))throw Error('Задайте ненулевое распределение выборки');
+    return {...values,...(geometry==='sdf'?{mix}:{geometry}),lr:num('lr'),backend:$('backend').value,qat:$('qat').value};
   }
   validate(ids){for(const id of ids){const input=$(id);if(input.type==='number'&&(!input.value||Number(input.value)<Number(input.min)||Number(input.value)>Number(input.max)||input.step==='1'&&!Number.isInteger(num(id))))throw Error(`Проверьте поле «${input.parentElement.textContent.trim()}»`);}}
-  clearModel(){this.session?.dispose();this.session=this.engine=this.quantEngine=null;this.activeSession=null;this.actualBytes=this.actualType=this.nfontBuffer=this.autoResults=null;this.bench=this.quantBench=null;$('bench-results').replaceChildren();$('auto-results').replaceChildren();$('actual-backend').textContent='—';}
-  reset(){this.clearModel();this.status(this.source?'Готово к обучению':'Ожидание');this.refresh();this.log('Модель и история очищены.');}
+  clearModel(){this.session?.dispose();this.session=this.engine=this.quantEngine=null;this.activeSession=null;this.actualBytes=this.actualType=this.nfontBuffer=this.autoResults=this.encodingMs=null;this.bench=this.quantBench=null;$('bench-results').replaceChildren();$('auto-results').replaceChildren();$('actual-backend').textContent='—';}
+  reset(){this.clearModel();this.prepareMode();this.refresh();this.log('Модель и история очищены.');}
   refresh(){this.views.preview();this.views.queueText();this.views.metrics();this.views.sizes();this.buttons();}
   async loadOriginal(file){return this.job('load',async()=>{this.status('Чтение шрифта');await wait();await this.setOriginal(await file.arrayBuffer(),file.name);});}
   async setOriginal(buffer,name){
@@ -86,7 +98,7 @@ export class App{
   }
   showFontInfo(){
     const a=this.source?.info, m=this.metadata;
-    const rows=a?[['Семейство',a.family],['Начертание',a.style],['Размер файла',`${format(a.bytes)} байт`],['Глифов / Unicode',`${format(a.glyphCount)} / ${format(a.unicodeCount)}`],['Units per em',format(a.units)],['Ascender / descender',`${a.ascender} / ${a.descender}`],['Контуры / сегменты',`${format(a.contours)} / ${format(a.segments)}`]]:m?[['Семейство',m.family],['Начертание',m.style],['Источник','.nfont · только веса'],['Глифов',format(m.glyphs.length)],['Units per em',format(m.units)],['Ascender / descender',`${m.ascender} / ${m.descender}`]]:[];
+    const rows=a?[['Семейство',a.family],['Начертание',a.style],['Размер файла',`${format(a.bytes)} байт`],['Глифов / Unicode',`${format(a.glyphCount)} / ${format(a.unicodeCount)}`],['Units per em',format(a.units)],['Ascender / descender',`${a.ascender} / ${a.descender}`],['Контуры / сегменты',`${format(a.contours)} / ${format(a.segments)}`]]:m?[['Семейство',m.family],['Начертание',m.style],['Источник',`.nfont · ${curveModes[this.engine?.geometry??$('geometry').value]}`],['Глифов',format(m.glyphs.length)],['Units per em',format(m.units)],['Ascender / descender',`${m.ascender} / ${m.descender}`]]:[];
     if(rows.length)facts($('font-info'),rows);else $('font-info').textContent='Данные шрифта появятся после загрузки.';
     $('range-box').hidden=!a;const hex=v=>`U+${v.toString(16).toUpperCase().padStart(4,'0')}`;
     $('ranges').textContent=this.source?.ranges.map(([a,b])=>a===b?hex(a):`${hex(a)}–${hex(b)}`).join(', ')??'';
@@ -94,26 +106,33 @@ export class App{
   prepare(){
     $('custom-box').hidden=$('preset').value!=='custom';if(!this.source)return;
     this.validate(['truncation']);const selection=selectGlyphs(this.source,$('preset').value,$('custom').value);
-    this.clearModel();const prepared=extractGlyphs(this.source,selection,num('truncation'));
-    this.metadata=prepared.metadata;this.contours=prepared.contours;this.fields=this.contours.map(c=>createSDF(c,this.metadata.truncation));
+    this.clearModel();this.comparison.clear();this.views.compareModes();const prepared=extractGlyphs(this.source,selection,num('truncation'));
+    this.metadata=prepared.metadata;this.contours=prepared.contours;this.outlines=prepared.outlines;this.topology=curveTopology(this.outlines);this.fields=this.contours.map(c=>createSDF(c,this.metadata.truncation));
     $('selection').textContent=`${format(selection.length)} глифов · ${format(this.metadata.glyphs.reduce((s,g)=>s+g.codes.length,0))} символов${selection.length>1000?' · большой набор':''}`;
     this.base=null;const token=++this.baseToken;
     if(selection.length)baselines(this.original,this.metadata).then(base=>{if(this.baseToken===token){this.base=base;this.views.sizes();if(base.woffError)this.log(`WOFF2: ${base.woffError}`);}}).catch(e=>{if(this.baseToken===token)this.log(`Размер поднабора недоступен: ${e.message}`,true);});
-    this.status(selection.length?'Готово к обучению':'Выберите символы');this.views.glyphs();this.refresh();
+    this.prepareMode();this.views.glyphs();this.refresh();
+  }
+  prepareMode(){
+    if(!this.source||!this.metadata?.glyphs.length){this.status(this.source?'Выберите символы':'Ожидание');return;}
+    if($('geometry').value!=='direct'){this.status('Готово к обучению');return;}
+    const started=performance.now(), payload={geometry:'direct',outlines:this.outlines,metadata:this.metadata};
+    const buffer=this.encode(payload);this.engine=new NeuralFont(decodeNeuralFont(buffer));this.nfontBuffer=buffer;this.actualBytes=buffer.byteLength;this.actualType='DELTA';
+    this.encodingMs=performance.now()-started;this.status('Контуры упакованы');$('actual-backend').textContent='JS';
   }
   async loadNeural(file){return this.job('load',async()=>{
-    const data=await file.arrayBuffer(), model=decodeNeuralFont(data);this.clearModel();++this.baseToken;this.projectId=null;this.source=this.original=this.contours=this.fields=this.base=null;this.filename=file.name;
-    this.nfontBuffer=data;this.setImported(model,data.byteLength,true);this.log(`${file.name}: восстановление из ${model.type} весов без исходного файла.`);
+    const data=await file.arrayBuffer(), model=decodeNeuralFont(data);this.clearModel();++this.baseToken;this.projectId=null;this.source=this.original=this.contours=this.fields=this.base=this.topology=this.outlines=null;this.filename=file.name;
+    this.comparison.clear();this.views.compareModes();this.nfontBuffer=data;this.setImported(model,data.byteLength,true);this.log(`${file.name}: ${curveModes[model.geometry]} · ${model.type} · без исходного файла.`);
   });}
   setImported(model,bytes,updateText){
-    this.metadata=model.metadata;this.engine=new NeuralFont(model);this.actualBytes=bytes;this.actualType=model.type;$('quant').value=model.type;
-    for(const [k,v] of Object.entries(model.architecture))$(k).value=v;
+    this.metadata=model.metadata;this.engine=new NeuralFont(model);this.actualBytes=bytes;this.actualType=model.type;$('geometry').value=model.geometry;
+    if(model.architecture){$('quant').value=model.type;for(const [k,v] of Object.entries(model.architecture))$(k).value=v;}
     $('truncation').value=model.metadata.truncation;$('selection').textContent=`${format(this.metadata.glyphs.length)} глифов в модели`;
     this.showFontInfo();this.status('Inference · JS');$('actual-backend').textContent='JS';
     if(updateText)$('preview-text').value=this.metadata.glyphs.slice(0,18).map(g=>String.fromCodePoint(g.codes[0])).join('');
     this.views.glyphs();this.refresh();
   }
-  model(weights,architecture=this.session?.architecture){return {architecture,metadata:this.metadata,weights};}
+  model(weights,architecture=this.session?.architecture){const geometry=$('geometry').value;return {architecture,metadata:this.metadata,weights,geometry,...(geometry==='curve'?{topology:this.topology}:{})};}
   live(point,weights,memory){
     this.engine=new NeuralFont(this.model(weights));this.quantEngine=null;point.iou=this.views.preview();point.glyphId=num('glyph');
     this.views.metrics(point,memory);if(this.session.history.length===1||this.session.step%250===0)this.views.queueText();
@@ -124,7 +143,7 @@ export class App{
     return this.job('train',async()=>{
       const signature=JSON.stringify([architecture,{...config,lr:null}]);
       if(this.session&&signature!==this.signature){this.log('Настройки изменились: начата новая модель.');this.clearModel();}
-      if(!this.session){this.status('Инициализация');this.session=await TrainingSession.create({architecture,metadata:this.metadata,contours:this.contours,config});this.signature=signature;}
+      if(!this.session){this.status('Инициализация');this.session=await TrainingSession.create({architecture,metadata:this.metadata,contours:this.contours,outlines:this.outlines,config});this.signature=signature;}
       this.activeSession=this.session;this.bench=this.quantBench=this.quantEngine=null;this.actualBytes=null;$('bench-results').replaceChildren();
       $('actual-backend').textContent=this.session.backend.toUpperCase();this.status('Обучение');this.log(`Обучение · ${this.session.backend.toUpperCase()} · шаг ${this.session.step}.`);
       const result=this.cancelled?'Пауза':await this.session.run({limit,learningRate:()=>{const lr=num('lr');return lr>=1e-6&&lr<=1?lr:config.lr;},onUpdate:(...args)=>this.live(...args),onStep:step=>{if(step%10===0)$('progress').style.width=`${100*step/limit}%`;}});
@@ -142,19 +161,26 @@ export class App{
       if(Number.isFinite(deadline))timer=setTimeout(this.cancelBenchmark,Math.max(0,deadline-performance.now()));
       worker.onmessage=({data:m})=>{if(m.progress){const [w,i,n]=m.progress;this.status(`Оценка ${w}² · ${i}/${n}`);}else if(m.error)finish(reject,Error(m.error));else finish(resolve,m.result);};
       worker.onerror=e=>finish(reject,Error(e.message));
-      worker.postMessage({model:{architecture:engine.architecture,metadata:engine.metadata,weights:engine.weights},contours:this.contours,resolutions});
+      const {architecture,metadata,weights,geometry,topology,outlines}=engine;
+      worker.postMessage({model:{architecture,metadata,weights,geometry,topology,outlines},contours:this.contours,resolutions});
     });
   }
   resolutions(){return $('benchmark-res').value==='all'?[32,64,128,256,512]:[num('benchmark-res')];}
-  async evaluate(){if(this.quantEngine)return this.quantize();return this.job('benchmark',async()=>{const result=await this.benchRun(this.engine,this.resolutions());if(!result){this.status('Оценка отменена');return;}this.bench=result;this.quantBench=null;this.views.benchmarks(result);this.status('Оценка готова');this.log('Контрольные растры рассчитаны для всего выбранного набора.');});}
+  recordComparison(results,type,bytes){
+    const geometry=$('geometry').value;
+    for(const {width,mean} of results)this.comparison.set(`${geometry}/${type}/${width}`,{geometry,type,width,bytes,seconds:this.session?.seconds??0,svgMs:mean.svgMs,iou:mean.iou,boundary:mean.boundary});
+    this.views.compareModes();
+  }
+  async evaluate(){if(this.quantEngine)return this.quantize();return this.job('benchmark',async()=>{const result=await this.benchRun(this.engine,this.resolutions());if(!result){this.status('Оценка отменена');return;}this.bench=result;this.quantBench=null;this.views.benchmarks(result);const direct=this.engine.geometry==='direct';this.recordComparison(result,direct?'DELTA':'FP32',direct?this.actualBytes:this.encode(this.engine,'FP32').byteLength);this.status('Оценка готова');this.log('Контрольные растры рассчитаны для всего выбранного набора.');});}
   encode(engine=this.engine,type=$('quant').value){return encodeNeuralFont(engine,engine.metadata,{type});}
   async quantize(){return this.job('benchmark',async()=>{
     const type=$('quant').value, buffer=this.encode(), quantized=await NeuralFont.load(buffer), resolutions=this.resolutions();
     const before=await this.benchRun(this.engine,resolutions);if(!before){this.status('Оценка отменена');return;}
     const after=await this.benchRun(quantized,resolutions);if(!after){this.status('Оценка отменена');return;}
+    this.recordComparison(before,'FP32',this.encode(this.engine,'FP32').byteLength);this.recordComparison(after,type,buffer.byteLength);
     this.quantEngine=quantized;this.actualBytes=buffer.byteLength;this.actualType=type;this.bench=before;this.quantBench=after;this.views.benchmarks(before,after);this.refresh();this.status(`Проверено · ${type}`);this.log(`${type} · ${buffer.byteLength} байт · IoU ${pct(before[0].mean.iou)} → ${pct(after[0].mean.iou)} при ${before[0].width}².`);
   });}
-  exportNfont(){const b=this.encode();this.actualBytes=b.byteLength;this.actualType=$('quant').value;this.views.sizes();download(b,'neurofont.nfont');this.log(`Экспорт NFNT: ${b.byteLength} байт.`);}
+  exportNfont(){const b=this.encode();this.actualBytes=b.byteLength;this.actualType=this.engine.geometry==='direct'?'DELTA':$('quant').value;this.views.sizes();download(b,'neurofont.nfont');this.log(`Экспорт NFNT: ${b.byteLength} байт.`);}
   exportSvg(){const text=this.viewEngine().renderSVG(num('glyph'),{resolution:num('resolution'),...vectorOptions()});download(text,'glyph.svg','image/svg+xml');this.log(`SVG: ${new Blob([text]).size} байт.`);}
   exportPng(){
     const g=this.viewEngine().renderGlyph(num('glyph'),{width:num('resolution')}), c=document.createElement('canvas');c.width=g.width;c.height=g.height;
@@ -163,7 +189,7 @@ export class App{
     c.toBlob(b=>{if(b)download(b,'glyph.png','image/png');},'image/png');
   }
   async exportFont(type){return this.job('export',async()=>{const font=await exportOutlineFont(this.viewEngine(),type,num('resolution'),vectorOptions(),(i,n)=>this.status(`Контуры ${i}/${n}`));download(font,`neurofont.${type}`,`font/${type}`);this.status(`${type.toUpperCase()} экспортирован`);this.log(`Экспорт ${type.toUpperCase()}: ${font.byteLength} байт.`);});}
-  report(){download(asText({font:this.metadata,backend:this.session?.backend??'JS',architecture:this.engine.architecture,settings:this.session?.config,history:this.session?.history,seconds:this.session?.seconds,baseline:this.base,sizes:this.sizes,runtimeBytes:this.runtimeBytes,nfontBytes:this.actualBytes,benchmark:this.bench,quantization:$('quant').value,quantized:this.quantBench,auto:this.autoResults}), 'experiment.json','application/json');}
+  report(){download(asText({font:this.metadata,geometry:this.engine.geometry,backend:this.session?.backend??'JS',architecture:this.engine.architecture,settings:this.session?.config,history:this.session?.history,seconds:this.session?.seconds,baseline:this.base,sizes:this.sizes,runtimeBytes:this.runtimeBytes,nfontBytes:this.actualBytes,benchmark:this.bench,quantization:this.engine.geometry==='direct'?null:$('quant').value,quantized:this.quantBench,auto:this.autoResults,comparison:[...this.comparison.values()]}), 'experiment.json','application/json');}
   async auto(){
     const keys=['auto-iou','auto-worst','auto-boundary','auto-time','auto-size','auto-steps'];this.validate(keys);
     const base=this.readArchitecture(),config=this.readConfig(),type=$('quant').value;
@@ -173,9 +199,9 @@ export class App{
       this.autoResults=[];let winner=null, fallback=null;const rows=()=>facts($('auto-results'),this.autoResults.map(r=>[`${r.width}×${r.layers} · ${r.bytes} Б`,r.reason]));
       for(const [width,layers] of [[8,2],[16,2],[16,3],[32,3],[64,3],[128,4]]){
         if(this.cancelled||performance.now()>=deadline)break;
-        const architecture={...base,width,layers},bytes=estimateBytes(architecture,this.metadata,type).total, row={width,layers,bytes,reason:'В процессе'};this.autoResults.push(row);rows();
+        const architecture={...base,width,layers},bytes=estimateBytes(architecture,this.metadata,type,this.geometryInfo()).total, row={width,layers,bytes,reason:'В процессе'};this.autoResults.push(row);rows();
         if(bytes>size){row.reason='Превышен лимит размера';rows();continue;}
-        const session=await TrainingSession.create({architecture,metadata:this.metadata,contours:this.contours,config});this.activeSession=session;$('actual-backend').textContent=session.backend.toUpperCase();
+        const session=await TrainingSession.create({architecture,metadata:this.metadata,contours:this.contours,outlines:this.outlines,config});this.activeSession=session;$('actual-backend').textContent=session.backend.toUpperCase();
         try{
           this.status(`Auto · ${width}×${layers}`);
           if(!this.cancelled)await session.run({limit,deadline,learningRate:()=>config.lr,onUpdate:p=>{$('step-label').textContent=`Auto ${width}×${layers} · ${p.step}/${limit}`;}});
@@ -192,8 +218,9 @@ export class App{
       }
       const picked=winner??fallback;
       if(picked){
-        this.session?.dispose();this.session=null;this.session=await TrainingSession.create({architecture:picked.architecture,metadata:this.metadata,contours:this.contours,config,...picked.snapshot});this.signature=JSON.stringify([picked.architecture,{...config,lr:null}]);
+        this.session?.dispose();this.session=null;this.session=await TrainingSession.create({architecture:picked.architecture,metadata:this.metadata,contours:this.contours,outlines:this.outlines,config,...picked.snapshot});this.signature=JSON.stringify([picked.architecture,{...config,lr:null}]);
         this.engine=picked.engine;this.quantEngine=picked.decoded;this.actualBytes=picked.row.bytes;this.actualType=type;this.bench=picked.before;this.quantBench=picked.after;for(const [k,v] of Object.entries(picked.architecture))$(k).value=v;
+        this.recordComparison(this.bench,'FP32',this.encode(this.engine,'FP32').byteLength);this.recordComparison(this.quantBench,type,this.actualBytes);
         this.views.benchmarks(this.bench,this.quantBench);this.refresh();
       }
       this.stopRequested=false;this.status(this.cancelled?'Поиск отменён':winner?'Архитектура найдена':'Цель не достигнута');this.log(winner?`Auto: ${winner.row.bytes} байт, IoU ${pct(winner.row.iou)}.`:'Auto: ни один завершённый кандидат не удовлетворил всем ограничениям.');
@@ -201,8 +228,8 @@ export class App{
   }
   settings(){return Object.fromEntries(savedFields.map(id=>[id,$(id).type==='checkbox'?$(id).checked:$(id).value]));}
   async save(toFile=false){return this.job('save',async()=>{
-    const id=this.projectId??`${this.metadata.family||'Neural'} · ${new Date().toLocaleString('ru')}`;
-    const project={version:1,id,filename:this.filename,settings:this.settings(),pan:this.views.pan,original:this.original,history:this.bench,quantHistory:this.quantBench,autoResults:this.autoResults,
+    const id=this.projectId??`${this.metadata.family||'Neural'} · ${curveModes[$('geometry').value]} · ${new Date().toLocaleString('ru')}`;
+    const project={version:1,id,filename:this.filename,settings:this.settings(),pan:this.views.pan,original:this.original,history:this.bench,quantHistory:this.quantBench,autoResults:this.autoResults,comparison:[...this.comparison],
       session:this.session?{architecture:this.session.architecture,config:this.session.config,signature:this.signature,...await this.session.checkpoint()}:null,
       nfont:!this.session&&this.engine?(this.nfontBuffer??this.encode(this.engine,'FP32')):null};
     if(toFile){download(asText({...project,original:project.original?base64(project.original):null,nfont:project.nfont?base64(project.nfont):null}),'training.nfcp','application/json');this.log('Контрольная точка сохранена в файл.');}
@@ -225,21 +252,21 @@ export class App{
     if(p?.version!==1||!p.settings||!(p.original instanceof ArrayBuffer||p.nfont instanceof ArrayBuffer))throw Error('Неверный формат проекта');
     const imported=p.nfont?decodeNeuralFont(p.nfont):null, source=p.original?parseFont(p.original):null;
     const settings=ids=>{for(const id of ids){const el=$(id),v=p.settings[id];if(v===undefined)continue;if(el.type==='checkbox')el.checked=!!v;else el.value=v;}};
-    this.clearModel();settings(savedFields.filter(id=>id!=='glyph'));this.source=source;this.original=p.original;this.filename=p.filename;
+    this.clearModel();$('geometry').value='sdf';settings(savedFields.filter(id=>id!=='glyph'));this.source=source;this.original=p.original;this.filename=p.filename;
     if(source){this.showFontInfo();this.prepare();}
-    else{++this.baseToken;this.contours=this.fields=this.base=null;this.nfontBuffer=p.nfont;this.setImported(imported,p.nfont.byteLength,false);}
+    else{++this.baseToken;this.contours=this.fields=this.base=this.topology=this.outlines=null;this.nfontBuffer=p.nfont;this.setImported(imported,p.nfont.byteLength,false);}
     if(source&&imported)this.engine=new NeuralFont(imported);
     if(p.session){
       if(!source)throw Error('Checkpoint тренировки требует исходный шрифт');
-      this.session=await TrainingSession.create({metadata:this.metadata,contours:this.contours,...p.session});this.signature=p.session.signature;
+      this.session=await TrainingSession.create({metadata:this.metadata,contours:this.contours,outlines:this.outlines,...p.session});this.signature=p.session.signature;
       this.engine=new NeuralFont(this.model(p.session.weights.map(w=>Float32Array.from(w))));$('actual-backend').textContent=this.session.backend.toUpperCase();
     }
-    this.projectId=p.id;this.bench=p.history;this.quantBench=p.quantHistory;this.autoResults=p.autoResults;
+    this.projectId=p.id;this.bench=p.history;this.quantBench=p.quantHistory;this.autoResults=p.autoResults;this.comparison=new Map(p.comparison??[]);this.views.compareModes();
     if(this.bench)this.views.benchmarks(this.bench,this.quantBench);
     if(this.engine&&this.quantBench){const packed=this.encode();this.quantEngine=await NeuralFont.load(packed);this.actualBytes=packed.byteLength;this.actualType=$('quant').value;}
     if(this.autoResults?.length)facts($('auto-results'),this.autoResults.map(r=>[`${r.width}×${r.layers} · ${r.bytes} Б`,r.reason]));
     this.views.pan=Array.isArray(p.pan)&&p.pan.length===2&&p.pan.every(Number.isFinite)?p.pan:[0,0];
     if(this.metadata.glyphs[Number(p.settings.glyph)])$('glyph').value=p.settings.glyph;
-    this.views.page=Math.floor(num('glyph')/24);this.views.gallery();this.status('Проект открыт');this.refresh();this.log(`Проект загружен: ${p.id}.`);
+    this.views.showSelectedPage();this.status('Проект открыт');this.refresh();this.log(`Проект загружен: ${p.id}.`);
   }
 }
