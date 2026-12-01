@@ -1,0 +1,9 @@
+import {dataset} from '../core/DatasetBuilder.js';
+let data;
+self.onmessage=({data:m})=>{
+  try{
+    if(m.init){data=dataset(...m.init);return;}
+    const batch=data.batch(m.step,m.size,m.validation);
+    self.postMessage({id:m.id,batch},Object.values(batch).map(a=>a.buffer));
+  } catch(error){self.postMessage({id:m.id,error:error.message});}
+};
