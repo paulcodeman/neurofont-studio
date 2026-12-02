@@ -116,6 +116,11 @@ export class Views{
     $('progress').style.width=`${Math.min(100,100*(s?.step??0)/Math.max(1,num('steps')))}%`;
     const history=s?.history??[], estimates=a.bench?.at(-1), items=[];
     if(s)items.push(['Время батчей',`${format(s.seconds,2)} с`],['Learning rate',format(p?.lr??num('lr'),7)]);
+    const goalPoint=s?.lastAccuracy;
+    if(goalPoint){
+      const score=goalPoint.accuracy<1&&goalPoint.accuracy>=.9999995?'>99,9999%':`${format(100*goalPoint.accuracy,4)}%`;
+      items.push(['Средний IoU · 32²',`${score} · шаг ${format(goalPoint.step)}`]);
+    }
     if(direct&&Number.isFinite(a.encodingMs)&&a.engine)items.push(['Упаковка и распаковка',`${format(a.encodingMs,2)} мс`]);
     if(memory)items.push(['Тензоры / байты',`${format(memory.numTensors)} / ${format(memory.numBytes)}${memory.unreliable?' ≈':''}`]);
     if(estimates)items.push(['IoU всего набора',pct(estimates.mean.iou)],['Худший глиф',`${estimates.worst.char} · ${pct(estimates.worst.iou)}`]);

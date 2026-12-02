@@ -1,5 +1,5 @@
 import * as tf from '@tensorflow/tfjs';
-import {checkArchitecture,layout} from './Architecture.js';
+import {checkArchitecture,layout,transferWeights} from './Architecture.js';
 import {random} from './DatasetBuilder.js';
 
 const fakeQuant=max=>tf.customGrad(x=>{
@@ -27,16 +27,19 @@ export class Trainer{
   constructor(a,metadata,config,weights){
     checkArchitecture(a);this.a=a;this.metadata=metadata;this.config=config;
     const shape=this.shape=layout(a,metadata.glyphs.length), rng=random(config.seed);
-    this.vars=shape.tensors.map((s,i)=>tf.tidy(()=>{
-      const length=s.reduce((m,n)=>m*n,1), values=weights?.[i]??new Float32Array(length);
-      if(!weights&&s.length===2){
-        const layer=(i-(a.embedding?1:0))/2;
-        const limit=layer<0?.3:a.activation==='siren'?(layer===0?1/s[0]:Math.sqrt(6/s[0])/30):Math.sqrt(6/(s[0]+s[1]));
-        for(let j=0;j<length;j++) values[j]=(rng()*2-1)*limit;
-      }
-      return tf.variable(tf.tensor(values,s));
-    }));
-    this.optimizer=tf.train.adam(config.lr);
+    this.vars=[];
+    try{
+      for(const [i,s] of shape.tensors.entries())this.vars.push(tf.tidy(()=>{
+        const length=s.reduce((m,n)=>m*n,1), values=weights?.[i]??new Float32Array(length);
+        if(!weights&&s.length===2){
+          const layer=(i-(a.embedding?1:0))/2;
+          const limit=layer<0?.3:a.activation==='siren'?(layer===0?1/s[0]:Math.sqrt(6/s[0])/30):Math.sqrt(6/(s[0]+s[1]));
+          for(let j=0;j<length;j++) values[j]=(rng()*2-1)*limit;
+        }
+        return tf.variable(tf.tensor(values,s));
+      }));
+      this.optimizer=tf.train.adam(config.lr);
+    }catch(error){this.vars.forEach(v=>v.dispose());throw error;}
     this.fake=config.qat==='INT4'?fakeQuant(7):config.qat==='INT8'?fakeQuant(127):null;
   }
   forward(ids,xy,quantized=false){
@@ -52,14 +55,20 @@ export class Trainer{
     }
     return h;
   }
-  loss(batch){
+  loss(batch,config=this.config){
     const n=batch.ids.length,p=this.forward(tf.tensor1d(batch.ids,'int32'),tf.tensor2d(batch.xy,[n,2]),true);
-    const [d,c]=tf.split(tf.tensor2d(batch.target,[n,2]),2,1), diff=p.sub(d).square();
-    if(this.config.geometry==='curve')return diff.mean();
+    const [d,c]=tf.split(tf.tensor2d(batch.target,[n,2]),2,1), residual=p.sub(d), diff=residual.square();
+    if(config.geometry==='curve'){
+      const share=(config.curveLoss??0)/100;
+      if(!share)return diff.mean();
+      const abs=residual.abs(), quadratic=abs.minimum(.05);
+      const huber=quadratic.square().add(abs.sub(quadratic).mul(.1));
+      return diff.mul(1-share).add(huber.mul(share)).mean();
+    }
     const near=d.abs().mul(-5).exp();
-    const regression=diff.mul(near.mul(this.config.near??2).add(1));
+    const regression=diff.mul(near.mul(config.near??2).add(1));
     const sign=tf.softplus(p.mul(d.sign()).mul(-6)).mul(tf.scalar(1).sub(c));
-    return regression.add(sign.mul(this.config.sign??.06)).add(p.square().mul(c).mul(this.config.contour??2)).mean();
+    return regression.add(sign.mul(config.sign??.06)).add(p.square().mul(c).mul(config.contour??2)).mean();
   }
   async train(batch,lr){
     this.optimizer.learningRate=lr;
@@ -72,9 +81,27 @@ export class Trainer{
     });
     try{return (await cost.data())[0];}finally{cost.dispose();}
   }
-  async validate(batch){const t=tf.tidy(()=>this.loss(batch));try{return (await t.data())[0];}finally{t.dispose();}}
+  async validate(batch,config){const t=tf.tidy(()=>this.loss(batch,config));try{return (await t.data())[0];}finally{t.dispose();}}
+  async quality(batch){
+    const t=tf.tidy(()=>this.forward(tf.tensor1d(batch.ids,'int32'),tf.tensor2d(batch.xy,[batch.ids.length,2]),true));
+    try{
+      const values=await t.data(),curve=this.config.geometry==='curve';
+      let total=0,boundary=0,fills=0,points=0,misses=0;
+      for(let i=0;i<values.length;i++){
+        const target=batch.target[i*2], exact=batch.target[i*2+1], error=(values[i]-target)**2;
+        total+=error;
+        if(!curve&&(exact||Math.abs(target)<=.25)){boundary+=error;points++;}
+        if(!curve&&!exact&&Math.abs(target)>.05){fills++;if((values[i]<0)!==(target<0))misses++;}
+      }
+      return {score:total/values.length,boundary:points?boundary/points:0,sign:fills?misses/fills:0};
+    }finally{t.dispose();}
+  }
   async predict(ids,xy){const t=tf.tidy(()=>this.forward(tf.tensor1d(ids,'int32'),tf.tensor2d(xy,[ids.length,2])));try{return await t.data();}finally{t.dispose();}}
   async snapshot(){return Promise.all(this.vars.map(async v=>Float32Array.from(await v.data())));}
+  async transplant(architecture,weights){
+    const initial=transferWeights(architecture,this.a,this.metadata.glyphs.length,weights,await this.snapshot());
+    tf.tidy(()=>this.vars.forEach((v,i)=>v.assign(tf.tensor(initial[i],v.shape))));
+  }
   async checkpoint(){const all=await this.optimizer.getWeights();try{return await Promise.all(all.map(async ({name,tensor})=>({name,shape:tensor.shape,values:await tensor.data()})));}finally{all[0]?.tensor.dispose();}}
   async restore(items){
     if(!items?.length)return;

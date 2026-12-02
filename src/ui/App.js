@@ -7,15 +7,18 @@ import {checkArchitecture} from '../core/Architecture.js';
 import {NeuralFont} from '../core/InferenceEngine.js';
 import {encodeNeuralFont,decodeNeuralFont,estimateBytes} from '../core/Codec.js';
 import {TrainingSession} from '../core/TrainingSession.js';
+import {architectureKeys,correctionLabels,curveCorrectionKeys,samplingKeys} from '../core/AutoCorrection.js';
 import {baselines,exportOutlineFont} from '../core/FontExporter.js';
 import {curveModes,curveTopology} from '../core/CurveData.js';
 import {saveProject,loadProject,listProjects,deleteProject} from '../storage/ProjectStorage.js';
 
 const sdfFields=['nearMix','uniformMix','lineMix','cornerMix','near','sign','contour','patience'];
-const setup=['geometry','preset','custom','embedding','width','layers','fourier','activation','truncation','backend','batch','seed','every','decay','clip','qat',...sdfFields];
+const setup=['geometry','preset','custom','embedding','width','layers','fourier','activation','truncation','backend','batch','seed','every','decay','clip','qat',...sdfFields,...curveCorrectionKeys];
 const textFields=['preview-text','text-size','tracking','leading','text-zoom','ink','paper'];
 const previewFields=['resolution','view','aa','guides','zoom','tolerance','min-area','curves'];
-const savedFields=[...setup,...previewFields,...textFields,'steps','lr','quant','chart-mode','logscale','benchmark-res','glyph','gallery-scale','gallery-count','auto-iou','auto-worst','auto-boundary','auto-time','auto-size','auto-steps'];
+const correctionFields=['correction-enabled','correction-mode','correction-every',...Object.keys(correctionLabels).map(id=>`lock-${id}`)];
+const savedFields=[...setup,...previewFields,...textFields,...correctionFields,'steps','accuracy-goal','lr','quant','chart-mode','logscale','benchmark-res','glyph','gallery-scale','gallery-count','auto-iou','auto-worst','auto-boundary','auto-time','auto-size','auto-steps'];
+const signature=(architecture,config)=>JSON.stringify([architecture,config].map(obj=>Object.keys(obj).sort().filter(key=>key!=='lr').map(key=>[key,obj[key]])));
 const runtimeURL=`${import.meta.env.BASE_URL}runtime/neurofont.js`;
 const wait=()=>new Promise(r=>setTimeout(r,0));
 function download(content,name,type='application/octet-stream'){
@@ -26,7 +29,7 @@ function base64(buffer){const bytes=new Uint8Array(buffer);let s='';for(let i=0;
 
 export class App{
   constructor(root){
-    this.baseToken=0;this.comparison=new Map();root.innerHTML=markup;this.views=new Views(this);this.chart=new LossChart($('chart'));this.log('Готово. Загрузите TTF, OTF или нейрошрифт NFNT.');
+    this.baseToken=0;this.correctionRevision=0;this.highlights=new Map();this.comparison=new Map();root.innerHTML=markup;this.views=new Views(this);this.chart=new LossChart($('chart'));this.log('Готово. Загрузите TTF, OTF или нейрошрифт NFNT.');
     this.bind();this.views.glyphs();this.views.sizes();this.views.metrics();this.buttons();
     this.runtime().then(blob=>{this.runtimeBytes=blob.size;this.views.sizes();}).catch(()=>{});
   }
@@ -43,7 +46,20 @@ export class App{
     drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');const file=e.dataTransfer.files[0];if(file&&!this.busy)this.safe(()=>/\.nfont$/i.test(file.name)?this.loadNeural(file):this.loadOriginal(file));};
     for(const id of ['preset','custom','truncation'])$(id).addEventListener('change',()=>this.safe(()=>this.prepare()));
     $('geometry').onchange=()=>this.safe(()=>{this.clearModel();this.projectId=null;this.prepareMode();this.refresh();});
-    for(const id of ['embedding','width','layers','activation','fourier','quant'])$(id).onchange=()=>{if(id==='quant'){this.quantEngine=null;this.quantBench=null;if(this.bench)this.views.benchmarks(this.bench);this.views.preview();this.views.queueText();}this.views.sizes();};
+    for(const id of ['embedding','width','layers','activation','fourier'])$(id).onchange=()=>this.safe(()=>{
+      if(this.session&&String(this.session.architecture[id])!==$(id).value){
+        try{this.readArchitecture();}catch(error){$(id).value=this.session.architecture[id];throw error;}
+        this.clearModel();this.prepareMode();this.refresh();
+        this.log('Архитектура изменена вручную. Следующее обучение начнётся с новой модели.');
+      }else this.views.sizes();
+    });
+    $('quant').onchange=()=>{this.quantEngine=null;this.quantBench=null;if(this.bench)this.views.benchmarks(this.bench);this.views.preview();this.views.queueText();this.views.sizes();};
+    $('correction-enabled').onchange=()=>{
+      this.correctionRevision++;this.buttons();
+      this.log($('correction-enabled').checked?'Автокорректировка включена.':'Автокорректировка выключена. Обучение использует текущие параметры.');
+    };
+    for(const id of Object.keys(correctionLabels))$(id).addEventListener('input',()=>this.clearHighlight(id));
+    for(const id of ['lr','correction-mode','correction-every'])$(id).oninput=()=>{this.correctionRevision++;};
     for(const id of previewFields)$(id).oninput=()=>this.safe(()=>this.views.preview());
     for(const id of textFields)$(id).oninput=()=>this.views.queueText();
     for(const id of ['chart-mode','logscale'])$(id).onchange=()=>this.views.chart();
@@ -64,8 +80,13 @@ export class App{
     const mode=$('geometry').value,direct=mode==='direct';
     for(const id of ['load-font','drop','load-nfont','projects','import-checkpoint'])$(id).disabled=busy;
     for(const id of setup)$(id).disabled=id==='geometry'?busy||engine&&!source:busy||!source&&['preset','custom','truncation'].includes(id)||direct&&!['preset','custom','truncation'].includes(id)||mode==='curve'&&sdfFields.includes(id);
+    if(engine&&!source)for(const id of [...architectureKeys,'activation'])$(id).disabled=true;
+    for(const id of curveCorrectionKeys){$(id).disabled||=mode!=='curve';$(`field-${id}`).hidden=mode!=='curve';}
+    for(const id of correctionFields)$(id).disabled=direct||busy&&this.busy!=='train'||mode==='curve'&&sdfFields.includes(id.slice(5));
+    for(const id of ['correction-mode','correction-every'])$(id).disabled||=!$('correction-enabled').checked;
     for(const id of ['start','auto'])$(id).disabled=busy||!ready||!source||direct;
     for(const id of ['steps','lr'])$(id).disabled=direct||busy&&this.busy!=='train';
+    $('accuracy-goal').disabled=direct||busy;
     for(const id of ['tolerance','min-area','curves'])$(id).disabled=mode!=='sdf';
     for(const id of ['pause','stop'])$(id).disabled=id==='pause'?this.busy!=='train':!running&&this.busy!=='benchmark';
     for(const id of ['reset','save','export-checkpoint'])$(id).disabled=busy||(id==='export-checkpoint'?!this.session:!ready)||id==='reset'&&!source;
@@ -82,12 +103,13 @@ export class App{
   geometryInfo(){return {geometry:$('geometry').value,topology:this.engine?.topology??this.topology,outlines:this.engine?.outlines??this.outlines};}
   readArchitecture(){const a={...Object.fromEntries(['embedding','width','layers','fourier'].map(id=>[id,num(id)])),activation:$('activation').value};checkArchitecture(a);return a;}
   readConfig(){
-    const geometry=$('geometry').value, fields=['batch','seed','every','decay','clip',...(geometry==='sdf'?sdfFields:[])];this.validate([...fields,'lr','steps','truncation']);
-    const values=Object.fromEntries(fields.map(id=>[id,num(id)])), mix=['nearMix','uniformMix','lineMix','cornerMix'].map(id=>values[id]);if(geometry==='sdf'&&!mix.some(n=>n>0))throw Error('Задайте ненулевое распределение выборки');
+    const geometry=$('geometry').value, fields=['batch','seed','every','decay','clip',...(geometry==='sdf'?sdfFields:curveCorrectionKeys)];this.validate([...fields,'lr','steps','truncation']);
+    if($('correction-enabled').checked)this.validate(['correction-every']);
+    const values=Object.fromEntries(fields.map(id=>[id,num(id)])), mix=samplingKeys.map(id=>values[id]);if(geometry==='sdf'&&!mix.some(n=>n>0))throw Error('Задайте ненулевое распределение выборки');
     return {...values,...(geometry==='sdf'?{mix}:{geometry}),lr:num('lr'),backend:$('backend').value,qat:$('qat').value};
   }
   validate(ids){for(const id of ids){const input=$(id);if(input.type==='number'&&(!input.value||Number(input.value)<Number(input.min)||Number(input.value)>Number(input.max)||input.step==='1'&&!Number.isInteger(num(id))))throw Error(`Проверьте поле «${input.parentElement.textContent.trim()}»`);}}
-  clearModel(){this.session?.dispose();this.session=this.engine=this.quantEngine=null;this.activeSession=null;this.actualBytes=this.actualType=this.nfontBuffer=this.autoResults=this.encodingMs=null;this.bench=this.quantBench=null;$('bench-results').replaceChildren();$('auto-results').replaceChildren();$('actual-backend').textContent='—';}
+  clearModel(){for(const id of this.highlights.keys())this.clearHighlight(id);this.session?.dispose();this.session=this.engine=this.quantEngine=null;this.activeSession=null;this.actualBytes=this.actualType=this.nfontBuffer=this.autoResults=this.encodingMs=null;this.bench=this.quantBench=null;$('bench-results').replaceChildren();$('auto-results').replaceChildren();$('actual-backend').textContent='—';}
   reset(){this.clearModel();this.prepareMode();this.refresh();this.log('Модель и история очищены.');}
   refresh(){this.views.preview();this.views.queueText();this.views.metrics();this.views.sizes();this.buttons();}
   async loadOriginal(file){return this.job('load',async()=>{this.status('Чтение шрифта');await wait();await this.setOriginal(await file.arrayBuffer(),file.name);});}
@@ -137,22 +159,62 @@ export class App{
     this.engine=new NeuralFont(this.model(weights));this.quantEngine=null;point.iou=this.views.preview();point.glyphId=num('glyph');
     this.views.metrics(point,memory);if(this.session.history.length===1||this.session.step%250===0)this.views.queueText();
   }
+  correctionSettings(){
+    const every=num('correction-every'),lr=num('lr');
+    return {enabled:$('correction-enabled').checked,mode:$('correction-mode').value,
+      every:Number.isInteger(every)&&every>=1&&every<=10000?every:100,
+      lr:lr>=1e-6&&lr<=1?lr:this.session.config.lr,revision:this.correctionRevision,
+      locks:new Set(Object.keys(correctionLabels).filter(id=>$(`lock-${id}`).checked))};
+  }
+  clearHighlight(id){
+    clearTimeout(this.highlights.get(id));this.highlights.delete(id);
+    $(`field-${id}`).classList.remove('corrected');$(`previous-${id}`).hidden=true;
+  }
+  correctionEvent({kind,step,key,before,value,structural,reason,baseline,quality,weights,error}){
+    const label=correctionLabels[key], change=`${label} ${format(before,6)} → ${format(value,6)}`;
+    const test=Number.isFinite(quality)?`MSE ${baseline.toPrecision(4)} → ${quality.toPrecision(4)}`:'нечисловая ошибка';
+    const prefix=`Автокорректировка · шаг ${step} · `;
+    if(kind==='apply'||kind==='rollback'){
+      const rolledBack=kind==='rollback',previous=$(`previous-${key}`);
+      $(key).value=rolledBack?before:value;
+      this.clearHighlight(key);
+      previous.textContent=`Было ${format(rolledBack?value:before,6)}`;previous.hidden=false;
+      $(`field-${key}`).classList.add('corrected');
+      $(key).closest('details')?.setAttribute('open','');
+      const field=$(`field-${key}`);
+      this.highlights.set(key,setTimeout(()=>field.classList.remove('corrected'),8000));
+      this.sessionSignature=signature(this.session.architecture,this.session.config);
+      this.engine=new NeuralFont(this.model(weights));this.actualBytes=null;
+      this.views.sizes();this.views.preview();this.views.queueText();
+    }
+    if(kind==='apply')this.log(prefix+`${change} · нет улучшения · ${reason}${structural?' · checkpoint создан, веса перенесены, Adam перезапущен':''}. Пробное изменение.`);
+    if(kind==='keep')this.log(prefix+`${label} · проверка пройдена · ${test}. Параметр сохранён.`);
+    if(kind==='rollback')this.log(prefix+`${label} · проверка выявила ухудшение · ${test}. Откат к ${format(before,6)}.`);
+    if(kind==='reject')this.log(prefix+`${change} · ${reason}. Проба отклонена · ${error??test}.`);
+    if(kind==='interrupted')this.log(prefix+`${label} · проверка прервана изменением настроек. Текущее значение сохранено.`);
+  }
   async train(){
-    const architecture=this.readArchitecture(),config=this.readConfig(),limit=num('steps');
+    this.validate(['accuracy-goal']);
+    const architecture=this.readArchitecture(),config=this.readConfig(),limit=num('steps'),threshold=num('accuracy-goal')/100;
     if(!this.session&&this.metadata.glyphs.length>1000&&!window.confirm(`Обучение ${this.metadata.glyphs.length} глифов может занять много времени. Продолжить?`))return;
     return this.job('train',async()=>{
-      const signature=JSON.stringify([architecture,{...config,lr:null}]);
-      if(this.session&&signature!==this.signature){this.log('Настройки изменились: начата новая модель.');this.clearModel();}
-      if(!this.session){this.status('Инициализация');this.session=await TrainingSession.create({architecture,metadata:this.metadata,contours:this.contours,outlines:this.outlines,config});this.signature=signature;}
+      const requested=signature(architecture,config);
+      if(this.session&&requested!==this.sessionSignature){this.log('Настройки изменились: начата новая модель.');this.clearModel();}
+      if(!this.session){this.status('Инициализация');this.session=await TrainingSession.create({architecture,metadata:this.metadata,contours:this.contours,outlines:this.outlines,config});this.sessionSignature=requested;}
       this.activeSession=this.session;this.bench=this.quantBench=this.quantEngine=null;this.actualBytes=null;$('bench-results').replaceChildren();
       $('actual-backend').textContent=this.session.backend.toUpperCase();this.status('Обучение');this.log(`Обучение · ${this.session.backend.toUpperCase()} · шаг ${this.session.step}.`);
-      const result=this.cancelled?'Пауза':await this.session.run({limit,learningRate:()=>{const lr=num('lr');return lr>=1e-6&&lr<=1?lr:config.lr;},onUpdate:(...args)=>this.live(...args),onStep:step=>{if(step%10===0)$('progress').style.width=`${100*step/limit}%`;}});
+      const result=this.cancelled?'Пауза':await this.session.run({limit,learningRate:()=>{const lr=num('lr');return lr>=1e-6&&lr<=1?lr:this.session.config.lr;},
+        goal:threshold>0&&this.metadata.glyphs.some(glyph=>!glyph.empty)?{threshold,measure:weights=>this.benchRun(this.model(weights),[],Infinity,true)}:null,
+        correction:()=>this.correctionSettings(),onCorrection:event=>this.correctionEvent(event),
+        onUpdate:(...args)=>this.live(...args),onStep:step=>{if(step%10===0)$('progress').style.width=`${100*step/limit}%`;}});
       if(this.session.step)this.engine=new NeuralFont(this.model(await this.session.trainer.snapshot()));this.activeSession=null;this.status(this.stopRequested?'Остановлено':result);this.stopRequested=false;
-      this.refresh();this.log(`${result} · ${this.session.step} шагов.`);
+      this.refresh();
+      const accuracy=result==='Цель по точности достигнута'?` · IoU ${pct(this.session.history.at(-1).accuracy)} при цели ${pct(threshold)}`:'';
+      this.log(`${result}${accuracy} · ${this.session.step} шагов.`);
     });
   }
   interrupt(stop){this.cancelled=true;this.stopRequested=stop;if(this.activeSession)this.activeSession.active=false;this.cancelBenchmark?.();this.status(stop?'Остановка…':'Пауза…');}
-  benchRun(engine,resolutions,deadline=Infinity){
+  benchRun(engine,resolutions,deadline=Infinity,accuracyOnly=false){
     if(this.cancelled||performance.now()>=deadline)return Promise.resolve(null);
     return new Promise((resolve,reject)=>{
       const worker=new Worker(new URL('../workers/benchmark.worker.js',import.meta.url),{type:'module'});
@@ -162,7 +224,7 @@ export class App{
       worker.onmessage=({data:m})=>{if(m.progress){const [w,i,n]=m.progress;this.status(`Оценка ${w}² · ${i}/${n}`);}else if(m.error)finish(reject,Error(m.error));else finish(resolve,m.result);};
       worker.onerror=e=>finish(reject,Error(e.message));
       const {architecture,metadata,weights,geometry,topology,outlines}=engine;
-      worker.postMessage({model:{architecture,metadata,weights,geometry,topology,outlines},contours:this.contours,resolutions});
+      worker.postMessage({model:{architecture,metadata,weights,geometry,topology,outlines},contours:this.contours,resolutions,accuracyOnly});
     });
   }
   resolutions(){return $('benchmark-res').value==='all'?[32,64,128,256,512]:[num('benchmark-res')];}
@@ -218,7 +280,7 @@ export class App{
       }
       const picked=winner??fallback;
       if(picked){
-        this.session?.dispose();this.session=null;this.session=await TrainingSession.create({architecture:picked.architecture,metadata:this.metadata,contours:this.contours,outlines:this.outlines,config,...picked.snapshot});this.signature=JSON.stringify([picked.architecture,{...config,lr:null}]);
+        this.session?.dispose();this.session=null;this.session=await TrainingSession.create({architecture:picked.architecture,metadata:this.metadata,contours:this.contours,outlines:this.outlines,config,...picked.snapshot});this.sessionSignature=signature(picked.architecture,config);
         this.engine=picked.engine;this.quantEngine=picked.decoded;this.actualBytes=picked.row.bytes;this.actualType=type;this.bench=picked.before;this.quantBench=picked.after;for(const [k,v] of Object.entries(picked.architecture))$(k).value=v;
         this.recordComparison(this.bench,'FP32',this.encode(this.engine,'FP32').byteLength);this.recordComparison(this.quantBench,type,this.actualBytes);
         this.views.benchmarks(this.bench,this.quantBench);this.refresh();
@@ -230,7 +292,7 @@ export class App{
   async save(toFile=false){return this.job('save',async()=>{
     const id=this.projectId??`${this.metadata.family||'Neural'} · ${curveModes[$('geometry').value]} · ${new Date().toLocaleString('ru')}`;
     const project={version:1,id,filename:this.filename,settings:this.settings(),pan:this.views.pan,original:this.original,history:this.bench,quantHistory:this.quantBench,autoResults:this.autoResults,comparison:[...this.comparison],
-      session:this.session?{architecture:this.session.architecture,config:this.session.config,signature:this.signature,...await this.session.checkpoint()}:null,
+      session:this.session?{architecture:this.session.architecture,config:this.session.config,...await this.session.checkpoint()}:null,
       nfont:!this.session&&this.engine?(this.nfontBuffer??this.encode(this.engine,'FP32')):null};
     if(toFile){download(asText({...project,original:project.original?base64(project.original):null,nfont:project.nfont?base64(project.nfont):null}),'training.nfcp','application/json');this.log('Контрольная точка сохранена в файл.');}
     else{await saveProject(project);this.projectId=id;this.log(`Проект сохранён: ${id}.`);}
@@ -251,14 +313,18 @@ export class App{
   async restore(p){
     if(p?.version!==1||!p.settings||!(p.original instanceof ArrayBuffer||p.nfont instanceof ArrayBuffer))throw Error('Неверный формат проекта');
     const imported=p.nfont?decodeNeuralFont(p.nfont):null, source=p.original?parseFont(p.original):null;
-    const settings=ids=>{for(const id of ids){const el=$(id),v=p.settings[id];if(v===undefined)continue;if(el.type==='checkbox')el.checked=!!v;else el.value=v;}};
+    const settings=ids=>{for(const id of ids){const el=$(id),v=p.settings[id];if(v===undefined&&id!=='accuracy-goal'&&!correctionFields.includes(id)&&!curveCorrectionKeys.includes(id))continue;if(el.type==='checkbox')el.checked=v===undefined?el.defaultChecked:!!v;else el.value=v??(el.tagName==='SELECT'?el.options[0].value:el.defaultValue);}};
     this.clearModel();$('geometry').value='sdf';settings(savedFields.filter(id=>id!=='glyph'));this.source=source;this.original=p.original;this.filename=p.filename;
     if(source){this.showFontInfo();this.prepare();}
     else{++this.baseToken;this.contours=this.fields=this.base=this.topology=this.outlines=null;this.nfontBuffer=p.nfont;this.setImported(imported,p.nfont.byteLength,false);}
     if(source&&imported)this.engine=new NeuralFont(imported);
     if(p.session){
       if(!source)throw Error('Checkpoint тренировки требует исходный шрифт');
-      this.session=await TrainingSession.create({metadata:this.metadata,contours:this.contours,outlines:this.outlines,...p.session});this.signature=p.session.signature;
+      const config=p.session.config.geometry==='curve'?{curveMix:0,curveLoss:0,...p.session.config}:p.session.config;
+      this.session=await TrainingSession.create({metadata:this.metadata,contours:this.contours,outlines:this.outlines,...p.session,config});
+      for(const [key,value] of Object.entries(this.session.architecture))$(key).value=value;
+      $('geometry').value=config.geometry??'sdf';
+      this.sessionSignature=signature(this.session.architecture,config);
       this.engine=new NeuralFont(this.model(p.session.weights.map(w=>Float32Array.from(w))));$('actual-backend').textContent=this.session.backend.toUpperCase();
     }
     this.projectId=p.id;this.bench=p.history;this.quantBench=p.quantHistory;this.autoResults=p.autoResults;this.comparison=new Map(p.comparison??[]);this.views.compareModes();

@@ -12,8 +12,8 @@ export function dataset(metadata,contours,settings){
   }));
   const order=fields.map((_,i)=>i), shuffle=random(settings.seed^0x156123);
   for(let i=order.length-1;i>0;i--){const j=Math.floor(shuffle()*(i+1));[order[i],order[j]]=[order[j],order[i]];}
-  const sum=settings.mix.reduce((a,b)=>a+b,0), mix=settings.mix.map(w=>w/sum);
-  return {fields, batch(step,n,validation=false){
+  return {fields, batch(step,n,validation=false,weights=settings.mix){
+    const sum=weights.reduce((a,b)=>a+b,0), mix=weights.map(w=>w/sum);
     const rng=random(settings.seed^Math.imul(step+1,0x27d4eb2d)^(validation?0x6ed9eba1:0));
     const ids=new Int32Array(n), xy=new Float32Array(n*2), target=new Float32Array(n*2);
     for(let i=0;i<n;i++){

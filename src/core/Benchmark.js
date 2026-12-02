@@ -1,6 +1,19 @@
 import {sampleGrid} from './SDFGenerator.js';
 import {glyphDomain} from './Geometry.js';
 export function maskIoU(a,b){let inter=0,union=0;for(let i=0;i<a.length;i++){const x=a[i]<0,y=b[i]<0;inter+=x&&y;union+=x||y;}return union?inter/union:1;}
+export const goalResolution=32;
+export function meanMaskIoU(engine,fields){
+  const {metadata}=engine;
+  let sum=0,count=0;
+  for(const [id,glyph] of metadata.glyphs.entries()){
+    if(glyph.empty)continue;
+    const reference=sampleGrid(fields[id].at,glyphDomain(glyph,metadata),goalResolution);
+    const predicted=engine.renderGlyph(id,{width:goalResolution,fresh:true});
+    sum+=maskIoU(reference.data,predicted.data);
+    count++;
+  }
+  return count?sum/count:null;
+}
 function edgeError(a,b,cutoff){
   if(!a.length&&!b.length)return 0;
   const cell=Math.max(cutoff/4,1e-6),span=Math.ceil(cutoff/cell);

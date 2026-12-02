@@ -6,7 +6,9 @@ export class LossChart{
   draw(mode,log,history,sizes,results){
     const bar=mode==='size'||mode==='quality', labels=mode==='size'?Object.keys(sizes):mode==='quality'?(results?.items??[]).slice(0,24).map(g=>g.char):history.map(p=>p.step);
     const lines=mode==='size'?[['Байт',Object.values(sizes).map(s=>s.total)]]:mode==='quality'?[['IoU',(results?.items??[]).slice(0,24).map(g=>g.iou)]]:mode==='loss'?[['Train',history.map(p=>p.loss)],['Validation',history.map(p=>p.validation)]]:mode==='iou'?[['IoU',history.map(p=>p.iou)]]:[['Шагов/с',history.map(p=>p.speed)]];
-    const data={labels,datasets:lines.map(([label,data],i)=>({label,data,borderColor:theme[i],backgroundColor:bar?theme:theme[i],borderWidth:2,pointRadius:history.length>40?0:2,tension:.2}))};
+    if(mode==='loss'&&history.some(p=>Number.isFinite(p.quality)))lines.push(['Контроль MSE',history.map(p=>p.quality)]);
+    if(mode==='iou'&&history.some(p=>Number.isFinite(p.accuracy)))lines.push(['IoU набора',history.map(p=>p.accuracy)]);
+    const data={labels,datasets:lines.map(([label,data],i)=>({label,data,borderColor:theme[i],backgroundColor:theme[i],borderWidth:2,pointRadius:history.length>40?0:2,tension:.2,spanGaps:['Validation','Контроль MSE','IoU набора'].includes(label)}))};
     const scale=mode==='loss'&&log?'logarithmic':'linear';
     if(this.chart&&this.key===`${mode}/${scale}`){this.chart.data=data;this.chart.update('none');return;}
     this.chart?.destroy();this.key=`${mode}/${scale}`;

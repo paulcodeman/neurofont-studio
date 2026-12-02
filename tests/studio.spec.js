@@ -3,6 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {syntheticFont} from './synthetic-font.js';
 import {decodeNeuralFont} from '../src/core/Codec.js';
 import {parseFont} from '../src/core/FontParser.js';
+import {layout} from '../src/core/Architecture.js';
 
 test('TTF → train → pause → restore IndexedDB → INT8 → reload standalone NFNT → SVG/TTF',async ({page})=>{
   const errors=[], external=[];page.on('pageerror',e=>errors.push(e.message));
@@ -56,6 +57,85 @@ test('OTF input, Auto Compress, actual INT4 file and portable checkpoint',async 
   await expect(field('state-badge')).toHaveText('Проект открыт');await expect(field('step-label')).toContainText('15 /');
   await field('steps').fill('20');await field('start').click();await expect(field('state-badge')).toHaveText('Цель по шагам достигнута');
   await expect(field('step-label')).toContainText('20 / 20');
+});
+
+test('accuracy goal defaults to 100%, stops early at a lower target and persists in a checkpoint',async ({page})=>{
+  const field=id=>page.locator(`#${id}`);
+  await page.goto('./');
+  await field('font-file').setInputFiles({name:'synthetic.ttf',mimeType:'font/ttf',buffer:Buffer.from(syntheticFont())});
+  await expect(field('accuracy-goal')).toHaveValue('100');
+  await expect(field('correction-enabled')).not.toBeChecked();
+  await field('backend').selectOption('cpu');
+  await field('width').fill('24');await field('batch').fill('128');
+  await field('every').fill('5');await field('steps').fill('1');
+  await field('start').click();
+  await expect(field('state-badge')).toHaveText('Цель по шагам достигнута');
+  await expect(field('metrics')).toContainText('Средний IoU · 32²');
+  await field('steps').fill('60');await field('accuracy-goal').fill('0.01');
+  await field('start').click();
+  await expect(field('state-badge')).toHaveText('Цель по точности достигнута');
+  await expect(field('logs')).toContainText('при цели 0,01%');
+  const downloading=page.waitForEvent('download');await field('export-checkpoint').click();
+  const checkpoint=JSON.parse((await readFile(await (await downloading).path())).toString());
+  expect(checkpoint.settings['accuracy-goal']).toBe('0.01');
+  expect(checkpoint.session.step).toBeGreaterThan(1);
+  expect(checkpoint.session.step).toBeLessThan(60);
+  expect(checkpoint.session.step%5).toBe(0);
+  expect(checkpoint.session.history.at(-1).accuracy).toBeGreaterThanOrEqual(.0001);
+});
+
+test('switches live correction to full mode, grows the network and resumes its checkpoint',async ({page})=>{
+  const field=id=>page.locator(`#${id}`);
+  const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.goto('./');
+  await field('font-file').setInputFiles({name:'synthetic.ttf',mimeType:'font/ttf',buffer:Buffer.from(syntheticFont())});
+  await field('backend').selectOption('cpu');
+  await field('width').fill('16');await field('batch').fill('256');
+  await field('accuracy-goal').fill('0');
+  await field('lr').fill('0.000001');await field('steps').fill('180');
+  await field('lock-lr').check();
+  await page.locator('.correction-lock:not(#lock-width)').evaluateAll(locks=>locks.forEach(lock=>{lock.checked=true;}));
+  await field('start').click();
+  await expect(field('state-badge')).toHaveText('Обучение');
+  await field('correction-enabled').check();
+  await field('correction-every').fill('4');
+  await expect(field('correction-mode')).toHaveValue('soft');
+  await expect(field('width')).toHaveValue('16');
+  await page.evaluate(()=>{
+    const logs=document.getElementById('logs');
+    const observer=new MutationObserver(()=>{
+      if(!logs.lastElementChild?.textContent.includes('checkpoint создан'))return;
+      observer.disconnect();
+      document.getElementById('correction-enabled').click();
+    });
+    observer.observe(logs,{childList:true});
+  });
+  await field('correction-mode').selectOption('full');
+  await expect(field('logs')).toContainText('checkpoint создан');
+  await expect(field('correction-enabled')).not.toBeChecked();
+  await expect(field('width')).toHaveValue('20');
+  await expect(field('previous-width')).toHaveText('Было 16');
+  await expect(field('field-width')).toHaveClass(/corrected/);
+  const count=await field('sizes').locator('div').filter({hasText:'Параметры MLP'}).locator('b').textContent();
+  expect(Number(count.replace(/\s/g,''))).toBe(layout({width:20,layers:3,embedding:8,fourier:2},2).count);
+  await expect(field('state-badge')).toHaveText('Цель по шагам достигнута');
+  await expect(field('width')).toHaveValue('20');
+  await expect(field('lr')).toHaveValue('0.000001');
+  const downloading=page.waitForEvent('download');await field('export-checkpoint').click();
+  const checkpoint=await readFile(await (await downloading).path());
+  const {session}=JSON.parse(checkpoint.toString());
+  expect(session.architecture.width).toBe(20);
+  expect(session.history[0].step).toBe(1);
+  expect(session.history.at(-1).step).toBe(180);
+  await page.reload();
+  await field('checkpoint-file').setInputFiles({name:'live.nfcp',mimeType:'application/json',buffer:checkpoint});
+  await expect(field('state-badge')).toHaveText('Проект открыт');
+  await expect(field('lock-lr')).toBeChecked();
+  await expect(field('width')).toHaveValue('20');
+  await field('steps').fill('182');await field('start').click();
+  await expect(field('state-badge')).toHaveText('Цель по шагам достигнута');
+  await expect(field('step-label')).toHaveText('182 / 182 шагов');
+  expect(errors).toEqual([]);
 });
 
 test('Bezier modes: compare DELTA and trained INT8, then reopen both without the source',async ({page})=>{

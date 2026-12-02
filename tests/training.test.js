@@ -4,6 +4,8 @@ import {pack,unpack,toHalf,fromHalf} from '../src/core/Quantizer.js';
 import {encodeNeuralFont,decodeNeuralFont,estimateBytes} from '../src/core/Codec.js';
 import {NeuralFont} from '../src/core/InferenceEngine.js';
 import {Trainer,chooseBackend} from '../src/core/Trainer.js';
+import {TrainingSession} from '../src/core/TrainingSession.js';
+import {AutoCorrection,correctionLabels} from '../src/core/AutoCorrection.js';
 import {parseFont,selectGlyphs,extractGlyphs} from '../src/core/FontParser.js';
 import {dataset} from '../src/core/DatasetBuilder.js';
 import {benchmark} from '../src/core/Benchmark.js';
@@ -49,6 +51,74 @@ test('Adam checkpoint resumes within float tolerance; no tensor growth; QAT trai
     const p=await a.train(batch,config.lr),q=await b.train(batch,config.lr);assert.equal(p,q);
     (await a.snapshot()).forEach((v,i)=>{const restored=b.vars[i].dataSync();v.forEach((x,j)=>assert.ok(Math.abs(x-restored[j])<1e-7));});
   }finally{a.dispose();b?.dispose();}
+});
+test('architecture growth retains predictions when extra features, neurons and ReLU layers are inserted',async()=>{
+  await ready;
+  const before={...architecture,embedding:0,activation:'relu'};
+  const after={...before,embedding:6,fourier:3,width:32,layers:3};
+  const original=new Trainer(before,metadata,config), expanded=new Trainer(after,metadata,config);
+  const batch=dataset(metadata,contours,config).batch(3,64);
+  try{
+    await original.train(batch,config.lr);
+    await expanded.transplant(before,await original.snapshot());
+    const prediction=await expanded.predict(batch.ids,batch.xy);
+    const expected=await original.predict(batch.ids,batch.xy);
+    prediction.forEach((value,i)=>assert.ok(Math.abs(value-expected[i])<1e-6));
+    assert.ok(Number.isFinite(await expanded.train(batch,config.lr)));
+  }finally{original.dispose();expanded.dispose();}
+});
+test('live controller rolls back weights and Adam at a batch boundary without rewinding steps',async()=>{
+  await ready;
+  const training={...config,batch:32,every:2};
+  const data=dataset(metadata,contours,config), trainer=new Trainer(architecture,metadata,training);
+  const worker={send:async ({step,size,validation,sampling})=>data.batch(step,size,validation,sampling),close(){}};
+  const session=Object.assign(new TrainingSession(),{architecture,metadata,config:training,validationConfig:training,
+    backend:'cpu',trainer,worker,controller:new AutoCorrection(),step:0,seconds:0,history:[],best:Infinity,stale:0});
+  const settings={enabled:true,mode:'full',every:1,lr:config.lr,revision:0,
+    locks:new Set(Object.keys(correctionLabels).filter(key=>key!=='width'))};
+  const events=[];
+  try{
+    const result=await session.run({limit:4,learningRate:()=>config.lr,correction:()=>settings,onStep:()=>{
+      if(session.trainer===trainer)trainer.quality=async ()=>({score:1,boundary:1,sign:0});
+    },onCorrection:event=>{
+      events.push(event);
+      if(event.kind==='apply'){
+        session.trainer.quality=async ()=>({score:2,boundary:2,sign:0});
+        assert.ok(session.architecture.width>architecture.width);
+      }
+    }});
+    assert.equal(result,'Цель по шагам достигнута');
+    assert.deepEqual(events.map(({kind,step})=>[kind,step]),[['apply',2],['rollback',3]]);
+    assert.equal(session.step,4);assert.equal(session.trainer,trainer);
+    assert.deepEqual(session.architecture,architecture);
+    assert.deepEqual(session.history.map(p=>p.step),[1,2,3,4]);
+    assert.equal((await trainer.checkpoint())[0].values[0],3);
+  }finally{session.dispose();}
+});
+test('soft correction changes the next batch and keeps that setting when disabled during the trial',async()=>{
+  await ready;
+  const training={...config,batch:32,every:2};
+  const data=dataset(metadata,contours,config), trainer=new Trainer(architecture,metadata,training);
+  const batches=[],events=[];
+  const worker={send:async ({step,size,validation,sampling})=>{
+    if(!validation)batches.push(size);
+    return data.batch(step,size,validation,sampling);
+  },close(){}};
+  const session=Object.assign(new TrainingSession(),{architecture,metadata,config:training,validationConfig:training,
+    backend:'cpu',trainer,worker,controller:new AutoCorrection(),step:0,seconds:0,history:[],best:Infinity,stale:0});
+  const settings={enabled:true,mode:'soft',every:1,lr:config.lr,revision:0,locks:new Set(['lr','uniformMix'])};
+  try{
+    await session.run({limit:4,learningRate:()=>config.lr,correction:()=>settings,
+      onStep:()=>{session.trainer.quality=async ()=>({score:1,boundary:1,sign:.5});},
+      onCorrection:({kind,key})=>{
+        events.push([kind,key]);
+        if(kind==='apply'){settings.enabled=false;settings.revision++;}
+      }});
+    assert.deepEqual(events,[['apply','batch'],['interrupted','batch']]);
+    assert.deepEqual(batches,[32,32,48,48]);
+    assert.equal(session.architecture,architecture);
+    assert.equal((await session.trainer.checkpoint())[0].values[0],4);
+  }finally{session.dispose();}
 });
 test('full CPU cycle: fit real geometry, encode, reload quantized, benchmark and export TTF',async(t)=>{
   await ready;
